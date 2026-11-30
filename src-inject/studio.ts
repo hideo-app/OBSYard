@@ -38,8 +38,10 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     receiver?: RTCRtpReceiver;
     frames?: number;
     lastFrameAt?: number;
-    /** nessun frame da un po' (camera spenta, ospite congelato) */
+    /** nessun frame da HIDE_MS (camera spenta, ospite congelato) */
     stalled?: boolean;
+    /** da quando la traccia è "muted" (performance.now), se lo è */
+    mutedAt?: number;
     /** Discord: ssrc ricevuto (dalle statistiche) e a chi appartiene (dalla connessione vocale) */
     ssrc?: number;
     dcUser?: string;
@@ -47,6 +49,24 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     w?: number;
     h?: number;
   }
+  /**
+   * Un video fermo (nessun fotogramma, o traccia "muted") svuota l'uscita solo dopo questo tempo:
+   * prima OBS tiene l'ultimo fotogramma. Le pause brevi (rete dell'ospite, attesa di un fotogramma
+   * completo, cambio di qualità di StreamYard) non fanno più diventare nero l'ospite per un attimo.
+   * Camera spenta (StreamYard) e backstage svuotano subito.
+   */
+  const HIDE_MS = 5000;
+
+  // ------------------------------------------- registro delle uscite (diagnosi)
+  // Ogni volta che un'uscita si svuota, riprende o cambia sorgente: console (info) e
+  // __obsyardTap.debug().events, con il motivo. Serve a capire "l'ospite è diventato nero".
+  const events: { t: string; what: string }[] = [];
+  const note = (what: string) => {
+    events.push({ t: new Date().toISOString().slice(11, 23), what });
+    if (events.length > 300) events.splice(0, 100);
+    console.info("[obsyard]", what);
+  };
+
   /** chiave = id nostro univoco: Janus chiama "janus0/janus1" le tracce di OGNI ospite */
   const tracks = new Map<string, Entry>();
   const uids = new WeakMap<MediaStreamTrack, string>();
@@ -236,8 +256,23 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
       publishTracks();
     };
     track.addEventListener("ended", onEnd);
-    // senza frame (camera spenta, ospite congelato): la fonte OBS nasconde l'ultimo fotogramma
+    // senza frame (camera spenta, ospite congelato): dopo HIDE_MS la fonte OBS nasconde l'ultimo
+    // fotogramma; una traccia già muta alla nascita non ha mai avuto immagine: nascosta subito
+    if (track.muted) tracks.get(uid)!.mutedAt = performance.now() - HIDE_MS;
     const onMute = () => {
+      const e = tracks.get(uid);
+      if (!e) return;
+      if (track.muted) {
+        e.mutedAt = performance.now();
+        // ricontrolla quando la pausa diventa abbastanza lunga da nascondere l'ospite
+        setTimeout(() => {
+          if (track.muted && tracks.get(uid) === e) {
+            publishTracks();
+            refreshAll();
+          }
+        }, HIDE_MS + 50);
+      } else e.mutedAt = undefined;
+      if (track.kind === "video") note(`${labelOf(e)}: traccia ${track.muted ? "muta" : "di nuovo attiva"}`);
       publishTracks();
       refreshAll();
     };
@@ -726,6 +761,8 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     value: {
       tap,
       sockets,
+      /** registro delle uscite: quando e perché si sono svuotate, riprese o hanno cambiato sorgente */
+      events,
       debug: () => ({
         syStreams: [...syStreams], syNames: [...syNames], localStream: [...localStream], offers: offerStream.size,
         dcSsrc: [...dcSsrc], dcActive: [...dcActive], dcNames: [...dcNames], dcSelf, dcSent: dcSent.size, pcs: allPcs.size,
@@ -991,17 +1028,52 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     }
   };
 
-  /** c'è video solo se la traccia produce frame e la piattaforma non la segna come camera spenta */
-  const videoActive = (video: MediaStreamTrack | null) => {
+  /**
+   * Perché una traccia video non va mostrata (null = va mostrata): produce frame, o è ferma da
+   * meno di HIDE_MS, e la piattaforma non la segna come camera spenta.
+   */
+  const hiddenWhy = (video: MediaStreamTrack): string | null => {
     const ve = tracks.get(uidOf(video) ?? "");
-    return !!video && video.enabled && !video.muted && !ve?.stalled && !(ve && syInfo(ve)?.hasVideo === false);
+    if (!video.enabled) return "traccia disattivata";
+    if (ve && syInfo(ve)?.hasVideo === false) return "camera spenta (StreamYard)";
+    if (video.muted && performance.now() - (ve?.mutedAt ?? -Infinity) >= HIDE_MS) return `traccia muta da ${HIDE_MS / 1000} s`;
+    if (ve?.stalled) return `nessun fotogramma da ${HIDE_MS / 1000} s`;
+    return null;
+  };
+  const videoActive = (video: MediaStreamTrack | null) => !!video && hiddenWhy(video) === null;
+
+  /** perché un'uscita non ha video (per il registro) */
+  const emptyWhy = (slot: number, video: MediaStreamTrack | null): string => {
+    if (video) return hiddenWhy(video) ?? "";
+    const id = slots[String(slot)]?.video;
+    if (!id) return "nessuna sorgente assegnata";
+    if (id.startsWith(AUDIO_ONLY)) return "persona senza video (solo audio)";
+    const live = tracks.get(id);
+    if (live) return onAir(live) === false ? `${labelOf(live)} fuori onda (backstage)` : "sorgente non attiva";
+    const old = ended.get(id);
+    if (old) return `traccia di ${old.label} terminata, in attesa che torni`;
+    return "sorgente non più presente";
+  };
+  const nameOf = (t: MediaStreamTrack | null) => {
+    const e = t && tracks.get(uidOf(t) ?? "");
+    return e ? labelOf(e) : "?";
+  };
+  /** registra i cambi di cosa mostra un'uscita (via: "fonte browser" o "plugin") */
+  const noteOutput = (slot: number, via: string, from: MediaStreamTrack | null, to: MediaStreamTrack | null) => {
+    if (from === to) return;
+    const out = `uscita ${slot} (${via})`;
+    if (!to) note(`${out}: vuota — ${emptyWhy(slot, resolveSlot(slot).video) || "?"}`);
+    else if (!from) note(`${out}: video di ${nameOf(to)}`);
+    else note(`${out}: da ${nameOf(from)} a ${nameOf(to)}`);
   };
 
   const applyTracks = async (s: Sub) => {
     const { video, audio } = resolveSlot(s.slot);
+    const shown = s.active ? (s.v.sender.track ?? null) : null;
     if (s.v.sender.track !== video) await s.v.sender.replaceTrack(video).catch((e) => log("replaceTrack", e));
     if (s.a.sender.track !== audio) await s.a.sender.replaceTrack(audio).catch((e) => log("replaceTrack", e));
     const active = videoActive(video);
+    if (s.active !== active || (active && shown !== video)) noteOutput(s.slot, "fonte browser", shown, active ? video : null);
     if (s.active !== active) {
       s.active = active;
       sendState(s);
@@ -1275,6 +1347,7 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     const { video, audio } = n.on ? resolveSlot(slot) : { video: null, audio: null };
     const wantV = n.video && video && videoActive(video) ? video : null;
     if (wantV !== (n.vTrack ?? null)) {
+      if (n.on && n.video) noteOutput(slot, "plugin", n.vTrack ?? null, wantV);
       nvStopVideo(n);
       if (wantV) nvStartVideo(slot, n, wantV);
     }
@@ -1547,7 +1620,10 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
 
   // Frame in arrivo, solo per le tracce remote attualmente su uno slot (costo: 1 getStats ogni 500 ms).
   // Chrome non segna subito "muted" una traccia remota che smette di ricevere frame.
-  const STALL_MS = 1200;
+  // Ferma da HIDE_MS = bloccata (l'uscita si svuota); le pause più brevi si registrano soltanto.
+  const STALL_MS = HIDE_MS;
+  /** pausa minima da registrare anche se non svuota l'uscita (il controllo gira ogni 500 ms) */
+  const PAUSE_NOTE_MS = 1500;
   /** controllo precedente ancora in corso: sotto carico getStats può durare più di 500 ms */
   let stallBusy = false;
   setInterval(async () => {
@@ -1581,12 +1657,17 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
         continue;
       }
       if (frames !== e.frames) {
+        // il video riparte dopo una pausa: quanto è durata (anche se non ha svuotato l'uscita)
+        const paused = e.lastFrameAt === undefined ? 0 : now - e.lastFrameAt;
+        if (e.frames !== undefined && paused >= PAUSE_NOTE_MS)
+          note(`${labelOf(e)}: video ripartito dopo ~${(paused / 1000).toFixed(1)} s senza fotogrammi`);
         e.frames = frames;
         e.lastFrameAt = now;
       }
       const stalled = now - (e.lastFrameAt ?? now) > STALL_MS;
       if (stalled !== !!e.stalled) {
         e.stalled = stalled;
+        if (stalled) note(`${labelOf(e)}: nessun fotogramma da ${STALL_MS / 1000} s, uscita svuotata`);
         changed = true;
       }
     }

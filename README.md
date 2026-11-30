@@ -62,10 +62,12 @@ Like guestroom.live's outputs:
 - A source can also open the output **by name**: `/slot/Cam%201` (⋮ → *Copy URL by name*; case and spaces do not matter). The name is read when OBS opens the page: after renaming the output, that source has to be updated. If a name is also another output's id (e.g. an output called "2"), the id wins.
 - A deleted output also leaves its group. A group left without outputs disappears.
 
-**Without video** (empty output, guest off air, camera off, guest stuck with no frame for more than 1.2 s), the output does not freeze on the last frame.
+**Without video** (empty output, guest off air, camera off, guest stuck with no frame for more than 5 s), the output does not freeze on the last frame.
 
 - It shows what you pick in **Without video: Transparent / Black**, at the top of the outputs.
 - Each output can differ from its ⋮ menu (*As the setting*, *Transparent* or *Black*); the exception shows as a tag next to the name.
+- Shorter pauses (the guest's network, StreamYard changing quality) keep the last frame, so a guest does not flash black for a moment.
+- Every time an output empties, comes back or changes source, the studio window logs it with the reason: in its console (`[obsyard]` lines) and in `__obsyardTap.events`.
 
 ### OBS plugin (no re-encoding)
 
