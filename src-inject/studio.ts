@@ -266,6 +266,13 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     }
     return origSRD.apply(this, arguments as any);
   } as any;
+  // Chromium non manda "connectionstatechange" quando è la pagina a chiamare close():
+  // senza questo ogni PeerConnection chiusa da StreamYard/Discord resterebbe in allPcs per sempre
+  const origClose = OrigPC.prototype.close;
+  OrigPC.prototype.close = function (this: RTCPeerConnection) {
+    allPcs.delete(this);
+    return origClose.apply(this, arguments as any);
+  } as any;
   W.RTCPeerConnection = HookedPC;
   if (W.webkitRTCPeerConnection) W.webkitRTCPeerConnection = HookedPC;
 
@@ -761,17 +768,35 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
   thumbCanvas.height = 108;
   const tctx = thumbCanvas.getContext("2d", { alpha: false })!;
   const captures = new WeakMap<MediaStreamTrack, any>();
+  /** tracce con una grabFrame ancora in corso: niente seconda cattura finché non finisce */
+  const grabbing = new WeakSet<MediaStreamTrack>();
 
   const grab = async (e: Entry): Promise<string | null> => {
     const IC = W.ImageCapture;
-    if (!IC || e.track.muted) return null;
-    let ic = captures.get(e.track);
-    if (!ic) captures.set(e.track, (ic = new IC(e.track)));
+    const track = e.track;
+    if (!IC || track.muted || e.stalled || grabbing.has(track)) return null;
+    let ic = captures.get(track);
+    if (!ic) captures.set(track, (ic = new IC(track)));
+    grabbing.add(track);
+    let late = false;
+    const pending = (ic.grabFrame() as Promise<ImageBitmap>)
+      .then((b) => {
+        // arrivato dopo il timeout: nessuno lo usa, va chiuso (un 1080p sono ~8 MB)
+        if (late) b.close();
+        return b;
+      })
+      .catch(() => null)
+      .finally(() => grabbing.delete(track));
     const bmp: ImageBitmap | null = await Promise.race([
-      ic.grabFrame() as Promise<ImageBitmap>,
-      new Promise<null>((r) => setTimeout(() => r(null), 500)),
-    ]).catch(() => null);
-    if (!bmp) return null;
+      pending,
+      new Promise<null>((r) =>
+        setTimeout(() => {
+          late = true;
+          r(null);
+        }, 500),
+      ),
+    ]);
+    if (!bmp || late) return null;
     if (e.w !== bmp.width || e.h !== bmp.height) {
       e.w = bmp.width;
       e.h = bmp.height;
