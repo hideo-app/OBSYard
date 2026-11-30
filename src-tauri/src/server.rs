@@ -45,6 +45,7 @@ pub async fn serve(hub: SharedHub, std_listener: std::net::TcpListener) {
         .route("/api/state", get(api_state))
         .route("/api/assign", get(api_assign))
         .route("/api/log", axum::routing::post(|body: String| async move { eprintln!("[studio] {body}"); }))
+        .layer(axum::middleware::from_fn(local_only))
         .with_state(hub);
     let listener = match tokio::net::TcpListener::from_std(std_listener) {
         Ok(l) => l,
@@ -54,6 +55,37 @@ pub async fn serve(hub: SharedHub, std_listener: std::net::TcpListener) {
         }
     };
     let _ = axum::serve(listener, app).await;
+}
+
+/// Solo OBS, le pagine di OBSYard e i programmi locali (Stream Deck, curl, script).
+/// Senza questo controllo un qualsiasi sito aperto nel browser potrebbe collegarsi a
+/// ws://127.0.0.1:7878/ws e ricevere la diretta, o cambiare le uscite con /api/assign.
+async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let h = req.headers();
+    let get = |name: header::HeaderName| h.get(name).and_then(|v| v.to_str().ok());
+    if allowed(get(header::HOST), get(header::ORIGIN), h.get("sec-fetch-site").and_then(|v| v.to_str().ok()), crate::PORT) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "OBSYard: richiesta da un altro sito rifiutata").into_response()
+    }
+}
+
+/// - Host: solo 127.0.0.1 / localhost sulla nostra porta (niente DNS rebinding)
+/// - Origin (pagine web, WebSocket compresi): solo le pagine servite da qui
+/// - Sec-Fetch-Site (ogni richiesta di un browser, anche <img>): stesso sito o indirizzo scritto a mano
+fn allowed(host: Option<&str>, origin: Option<&str>, fetch_site: Option<&str>, port: u16) -> bool {
+    let ours = |h: &str| h == format!("127.0.0.1:{port}") || h.eq_ignore_ascii_case(&format!("localhost:{port}"));
+    let Some(host) = host else { return false };
+    if !ours(host) {
+        return false;
+    }
+    if let Some(o) = origin {
+        let Some(rest) = o.strip_prefix("http://") else { return false };
+        if !ours(rest) {
+            return false;
+        }
+    }
+    !matches!(fetch_site, Some(s) if s != "same-origin" && s != "none")
 }
 
 async fn index(State(hub): State<SharedHub>) -> Html<String> {
@@ -207,4 +239,37 @@ async fn handle_ws(socket: WebSocket, slot: u32, hub: SharedHub) {
     }
     writer.abort();
     hub.lock().unwrap_or_else(|e| e.into_inner()).viewer_leave(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    const H: Option<&str> = Some("127.0.0.1:7878");
+
+    #[test]
+    fn obs_e_programmi_locali_passano() {
+        // fonte browser di OBS: WebSocket dalla pagina servita da qui
+        assert!(allowed(H, Some("http://127.0.0.1:7878"), Some("same-origin"), 7878));
+        assert!(allowed(Some("localhost:7878"), Some("http://localhost:7878"), None, 7878));
+        // URL incollato nella fonte o nel browser
+        assert!(allowed(H, None, Some("none"), 7878));
+        // Stream Deck, curl, script: niente Origin né Sec-Fetch
+        assert!(allowed(H, None, None, 7878));
+    }
+
+    #[test]
+    fn altri_siti_rifiutati() {
+        // WebSocket aperto da un sito qualsiasi
+        assert!(!allowed(H, Some("https://evil.example"), Some("cross-site"), 7878));
+        assert!(!allowed(H, Some("null"), None, 7878));
+        // <img src=".../api/assign"> da un sito: niente Origin, ma Sec-Fetch-Site sì
+        assert!(!allowed(H, None, Some("cross-site"), 7878));
+        assert!(!allowed(H, None, Some("same-site"), 7878));
+        // DNS rebinding: nome di un altro dominio che punta a 127.0.0.1
+        assert!(!allowed(Some("evil.example:7878"), Some("http://evil.example:7878"), Some("same-origin"), 7878));
+        assert!(!allowed(None, None, None, 7878));
+        // un'altra porta locale
+        assert!(!allowed(H, Some("http://127.0.0.1:3000"), Some("same-site"), 7878));
+    }
 }

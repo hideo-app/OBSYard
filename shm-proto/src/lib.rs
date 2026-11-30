@@ -114,6 +114,38 @@ pub struct FrameMeta {
     pub _pad: u32,
 }
 
+/// largest side accepted for a frame (8K and a margin)
+pub const MAX_SIDE: u32 = 16_384;
+
+impl FrameMeta {
+    /// The description fits a slot of `slot_size` bytes: known format with its number of planes,
+    /// and every plane (offset + stride × rows) inside the bytes used. OBS reads each plane from
+    /// these offsets and strides, so a frame that fails this must never reach it: it would read
+    /// outside the shared memory and crash OBS. `format == 0` (no picture) is not a frame.
+    pub fn fits(&self, slot_size: u32) -> bool {
+        let (w, h) = (self.width as u64, self.height as u64);
+        if w == 0 || h == 0 || self.width > MAX_SIDE || self.height > MAX_SIDE || self.size > slot_size {
+            return false;
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        // (bytes of a row, rows) of each plane
+        let planes: &[(u64, u64)] = match self.format {
+            format::I420 => &[(w, h), (cw, ch), (cw, ch)],
+            format::NV12 => &[(w, h), (cw * 2, ch)],
+            format::RGBA | format::BGRA | format::BGRX => &[(w * 4, h)],
+            format::I444 => &[(w, h), (w, h), (w, h)],
+            _ => return false,
+        };
+        if self.planes as usize != planes.len() {
+            return false;
+        }
+        planes.iter().enumerate().all(|(p, &(row, rows))| {
+            let (off, stride) = (self.offset[p] as u64, self.stride[p] as u64);
+            stride >= row && off + stride * (rows - 1) + row <= self.size as u64
+        })
+    }
+}
+
 #[repr(C)]
 pub struct FramesHeader {
     pub magic: u32,
@@ -182,6 +214,56 @@ const _: () = assert!(std::mem::size_of::<FramesHeader>() <= FRAMES_DATA);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nv12(w: u32, h: u32) -> FrameMeta {
+        let y = w * h;
+        FrameMeta {
+            width: w,
+            height: h,
+            format: format::NV12,
+            planes: 2,
+            offset: [0, y, 0, 0],
+            stride: [w, w, 0, 0],
+            size: y + w * h.div_ceil(2),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn frames_that_fit() {
+        assert!(nv12(1920, 1080).fits(1920 * 1080 * 3 / 2));
+        let i420 = FrameMeta {
+            width: 1279,
+            height: 721,
+            format: format::I420,
+            planes: 3,
+            offset: [0, 1280 * 721, 1280 * 721 + 640 * 361, 0],
+            stride: [1280, 640, 640, 0],
+            size: 1280 * 721 + 2 * 640 * 361,
+            ..Default::default()
+        };
+        assert!(i420.fits(i420.size));
+        let rgba = FrameMeta { width: 64, height: 32, format: format::RGBA, planes: 1, stride: [256, 0, 0, 0], size: 256 * 32, ..Default::default() };
+        assert!(rgba.fits(rgba.size));
+    }
+
+    #[test]
+    fn frames_that_would_read_outside() {
+        let ok = nv12(1920, 1080);
+        let slot = ok.size;
+        // offset past the data
+        assert!(!FrameMeta { offset: [0, 0xFFFF_FF00, 0, 0], ..ok }.fits(slot));
+        // stride too big for the rows
+        assert!(!FrameMeta { stride: [4096, 1920, 0, 0], ..ok }.fits(slot));
+        // stride smaller than a row
+        assert!(!FrameMeta { stride: [100, 1920, 0, 0], ..ok }.fits(slot));
+        // bigger than the slot, wrong plane count, unknown format, huge or empty sides
+        assert!(!ok.fits(slot - 1));
+        assert!(!FrameMeta { planes: 1, ..ok }.fits(slot));
+        assert!(!FrameMeta { format: 99, ..ok }.fits(slot));
+        assert!(!FrameMeta { width: 0, ..ok }.fits(slot));
+        assert!(!FrameMeta { height: MAX_SIDE + 1, ..ok }.fits(slot));
+    }
 
     #[test]
     fn wide_fields_round_trip_and_cut() {

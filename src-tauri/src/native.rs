@@ -440,6 +440,12 @@ fn copy_video(o: &mut Out) {
         o.last_seq = seq; // non entra: lo studio chiede buffer più grandi
         return;
     }
+    // la descrizione arriva dalla pagina: piani fuori dai byte usati farebbero leggere a OBS
+    // fuori dalla memoria condivisa (crash di OBS). "Nessuna immagine" (formato 0) passa.
+    if meta.format != 0 && !meta.fits(size as u32) {
+        o.last_seq = seq;
+        return;
+    }
     let h = frames.get::<FramesHeader>();
     let next = (h.current.load(Ordering::Acquire) as usize + 1) % SLOTS;
     unsafe {

@@ -501,7 +501,8 @@ fn run(src: SendPtr, child: SendPtr, sh: Arc<Shared>, stop: Arc<AtomicBool>) {
                     shown_empty = true;
                 } else {
                     let base = unsafe { (view.ptr() as *const u8).add(FRAMES_DATA + slot * h.slot_size as usize) };
-                    if meta.size <= h.slot_size {
+                    // every plane inside the slot, or OBS would read outside the shared memory
+                    if meta.fits(h.slot_size) {
                         output_frame(child.0, base, &meta);
                         sh.pic_w.store(meta.width, Ordering::Relaxed);
                         sh.pic_h.store(meta.height, Ordering::Relaxed);
