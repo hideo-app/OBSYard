@@ -151,13 +151,13 @@ fn state() -> &'static Mutex<State> {
 
 /// stato del plugin per uscita, per la Regia: (lo legge, in programma, visibile)
 pub fn status() -> HashMap<u32, (bool, bool, bool)> {
-    let s = state().lock().unwrap();
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
     s.outs.iter().map(|(id, o)| (*id, (o.wanted, o.active, o.showing))).collect()
 }
 
 /// uscite lette dal plugin e se ne vuole l'audio (per ripassarle a una pagina ricaricata)
 pub fn readers() -> Vec<(u32, bool)> {
-    let s = state().lock().unwrap();
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
     s.outs.iter().filter(|(_, o)| o.wanted).map(|(id, o)| (*id, o.wants_audio)).collect()
 }
 
@@ -166,7 +166,7 @@ pub fn readers() -> Vec<(u32, bool)> {
 /// Avvia il ciclo che copia i fotogrammi verso il plugin (uno ogni 2 ms al massimo).
 pub fn start(app: AppHandle) {
     {
-        let mut s = state().lock().unwrap();
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         s.app = Some(app);
         #[cfg(windows)]
         {
@@ -182,7 +182,7 @@ pub fn start(app: AppHandle) {
 
 /// Le uscite di OBSYard (id, nome, nero senza video): l'indice che il plugin mostra nella tendina.
 pub fn set_outputs(list: &[(u32, String, bool)]) {
-    let mut s = state().lock().unwrap();
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
     let ids: Vec<u32> = list.iter().map(|(id, _, _)| *id).collect();
     s.outs.retain(|id, _| ids.contains(id));
     for (id, name, black) in list {
@@ -286,7 +286,7 @@ fn post_buffers(app: &AppHandle, id: u32, slot_size: usize) {
                 b.put_u32(0, WV_AUDIO_MAGIC);
                 b.put_u32(4, AUDIO_CAPACITY);
             });
-            let mut s = state().lock().unwrap();
+            let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(o) = s.outs.get_mut(&id) {
                 if video.is_none() {
                     eprintln!("[obsyard] plugin OBS: buffer video per l'uscita {id} non creato (WebView2 troppo vecchio?)");
@@ -303,7 +303,7 @@ fn post_buffers(app: &AppHandle, id: u32, slot_size: usize) {
 /// Lo studio ha ricaricato la pagina (buffer persi): li ripassa per le uscite lette dal plugin.
 pub fn repost(app: &AppHandle) {
     let wanted: Vec<(u32, usize)> = {
-        let mut s = state().lock().unwrap();
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         s.outs
             .iter_mut()
             .filter(|(_, o)| o.wanted)
@@ -330,7 +330,7 @@ pub fn grow(app: &AppHandle, id: u32, bytes: usize) {
         return;
     }
     {
-        let mut s = state().lock().unwrap();
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(o) = s.outs.get_mut(&id) else { return };
         #[cfg(windows)]
         {
@@ -350,19 +350,24 @@ fn run() {
     loop {
         std::thread::sleep(Duration::from_millis(2));
         tick += 1;
-        let (changed_wanted, changed_tally, app) = pass(tick);
+        // un errore in un giro non deve fermare per sempre il thread (e con lui il plugin OBS)
+        let Ok((changed_wanted, changed_tally, app)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pass(tick))) else {
+            eprintln!("[obsyard] plugin OBS: errore nel ciclo di copia, riprovo");
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         let Some(app) = app else { continue };
         for (id, on, audio, fresh) in &changed_wanted {
             if *on && *fresh {
                 post_buffers(&app, *id, FIRST_SLOT);
             }
             if let Some(hub) = app.try_state::<SharedHub>() {
-                hub.lock().unwrap().native_capture(*id, *on, *audio);
+                hub.lock().unwrap_or_else(|e| e.into_inner()).native_capture(*id, *on, *audio);
             }
         }
         if !changed_wanted.is_empty() || changed_tally {
             if let Some(hub) = app.try_state::<SharedHub>() {
-                hub.lock().unwrap().emit_state();
+                hub.lock().unwrap_or_else(|e| e.into_inner()).emit_state();
             }
         }
     }
@@ -371,7 +376,7 @@ fn run() {
 /// Un giro: battito, uscite lette dal plugin, copia dei fotogrammi e dell'audio arrivati.
 /// cambi di lettura: (uscita, letta, con audio, appena cominciata)
 fn pass(tick: u64) -> (Vec<(u32, bool, bool, bool)>, bool, Option<AppHandle>) {
-    let mut s = state().lock().unwrap();
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
     let mut wanted_changes = vec![];
     let mut tally_changed = false;

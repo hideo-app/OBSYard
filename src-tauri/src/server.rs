@@ -57,7 +57,7 @@ pub async fn serve(hub: SharedHub, std_listener: std::net::TcpListener) {
 }
 
 async fn index(State(hub): State<SharedHub>) -> Html<String> {
-    let outputs = hub.lock().unwrap().outputs.clone();
+    let outputs = hub.lock().unwrap_or_else(|e| e.into_inner()).outputs.clone();
     let links: String = outputs
         .iter()
         .map(|o| {
@@ -96,7 +96,7 @@ fn html_escape(s: &str) -> String {
 /// /slot/3 (id) oppure /slot/Cam%201 (nome dell'uscita). Il nome si risolve all'apertura della
 /// pagina: rinominata l'uscita, la fonte continua a funzionare finché OBS non la ricarica.
 async fn slot_page(Path(key): Path<String>, State(hub): State<SharedHub>) -> Response {
-    let Some(n) = hub.lock().unwrap().output_by_key(&key) else {
+    let Some(n) = hub.lock().unwrap_or_else(|e| e.into_inner()).output_by_key(&key) else {
         return (StatusCode::NOT_FOUND, "uscita inesistente").into_response();
     };
     Html(SLOT_HTML.replace("__SLOT__", &n.to_string())).into_response()
@@ -128,7 +128,7 @@ async fn viewer_js() -> impl IntoResponse {
 }
 
 async fn api_state(State(hub): State<SharedHub>) -> Response {
-    axum::Json(hub.lock().unwrap().snapshot()).into_response()
+    axum::Json(hub.lock().unwrap_or_else(|e| e.into_inner()).snapshot()).into_response()
 }
 
 #[derive(Deserialize)]
@@ -143,7 +143,7 @@ struct AssignQuery {
 
 /// Per Stream Deck / script: GET /api/assign?slot=1&video=Mario
 async fn api_assign(Query(q): Query<AssignQuery>, State(hub): State<SharedHub>) -> Response {
-    let mut h = hub.lock().unwrap();
+    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot) = h.output_by_key(&q.slot) else {
         return (StatusCode::NOT_FOUND, "uscita inesistente").into_response();
     };
@@ -178,7 +178,7 @@ async fn ws(ws: WebSocketUpgrade, Query(q): Query<WsQuery>, State(hub): State<Sh
 async fn handle_ws(socket: WebSocket, slot: u32, hub: SharedHub) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let id = hub.lock().unwrap().viewer_join(slot, tx);
+    let id = hub.lock().unwrap_or_else(|e| e.into_inner()).viewer_join(slot, tx);
 
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
@@ -192,7 +192,7 @@ async fn handle_ws(socket: WebSocket, slot: u32, hub: SharedHub) {
         match msg {
             Message::Text(t) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) {
-                    let mut h = hub.lock().unwrap();
+                    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
                     match v["type"].as_str() {
                         // tally e statistiche restano nell'hub: allo studio va solo il signaling
                         Some("tally") => h.viewer_tally(id, v["active"] == true, v["visible"] == true),
@@ -206,5 +206,5 @@ async fn handle_ws(socket: WebSocket, slot: u32, hub: SharedHub) {
         }
     }
     writer.abort();
-    hub.lock().unwrap().viewer_leave(id);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).viewer_leave(id);
 }

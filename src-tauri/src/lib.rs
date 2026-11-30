@@ -64,22 +64,22 @@ fn studio_url(platform: &str) -> String {
 
 #[tauri::command]
 fn pub_ready(hub: State<SharedHub>) {
-    hub.lock().unwrap().publisher_ready();
+    hub.lock().unwrap_or_else(|e| e.into_inner()).publisher_ready();
 }
 
 #[tauri::command]
 fn pub_tracks(hub: State<SharedHub>, tracks: Value) {
-    hub.lock().unwrap().set_tracks(tracks);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_tracks(tracks);
 }
 
 #[tauri::command]
 fn pub_signal(hub: State<SharedHub>, viewer_id: u64, msg: Value) {
-    hub.lock().unwrap().to_viewer(viewer_id, &msg);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).to_viewer(viewer_id, &msg);
 }
 
 #[tauri::command]
 fn pub_fullres(hub: State<SharedHub>, status: String) {
-    hub.lock().unwrap().full_res_report(status);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).full_res_report(status);
 }
 
 /// lo studio ha un fotogramma che non entra nel buffer verso il plugin OBS
@@ -90,106 +90,106 @@ fn pub_native_grow(app: tauri::AppHandle, slot: u32, bytes: usize) {
 
 #[tauri::command]
 fn set_full_res(hub: State<SharedHub>, on: bool) {
-    hub.lock().unwrap().set_full_res(on);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_full_res(on);
 }
 
 #[tauri::command]
 fn pub_thumbs(hub: State<SharedHub>, thumbs: Value) {
-    hub.lock().unwrap().emit_thumbs(thumbs);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).emit_thumbs(thumbs);
 }
 
 // ---------- comandi chiamati dalla UI di controllo ----------
 
 #[tauri::command]
 fn get_state(hub: State<SharedHub>) -> Value {
-    hub.lock().unwrap().snapshot()
+    hub.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
 }
 
 #[tauri::command]
 fn assign(hub: State<SharedHub>, slot: u32, assign: SlotAssign, fill: Option<bool>, dup: Option<bool>, queue: Option<bool>) -> Value {
     // dalla Regia: chiede la prova di riempimento; fill = true quando confermata, dup = true "Duplica"
     let mode = if dup == Some(true) { "dup" } else if fill == Some(true) { "fill" } else if queue == Some(true) { "queue" } else { "ask" };
-    hub.lock().unwrap().assign(slot, assign, mode)
+    hub.lock().unwrap_or_else(|e| e.into_inner()).assign(slot, assign, mode)
 }
 
 #[tauri::command]
 fn group_end_fill(hub: State<SharedHub>, id: u32) {
-    hub.lock().unwrap().group_end_fill(id);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).group_end_fill(id);
 }
 
 #[tauri::command]
 fn set_settings(hub: State<SharedHub>, settings: Settings) {
-    hub.lock().unwrap().set_settings(settings);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_settings(settings);
 }
 
 #[tauri::command]
 fn group_save(hub: State<SharedHub>, group: GroupConfig) -> Result<u32, String> {
-    hub.lock().unwrap().group_save(group)
+    hub.lock().unwrap_or_else(|e| e.into_inner()).group_save(group)
 }
 
 #[tauri::command]
 fn group_delete(hub: State<SharedHub>, id: u32) {
-    hub.lock().unwrap().group_delete(id);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).group_delete(id);
 }
 
 #[tauri::command]
 fn group_remove(hub: State<SharedHub>, id: u32, track: String) {
-    hub.lock().unwrap().group_remove(id, &track);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).group_remove(id, &track);
 }
 
 #[tauri::command]
 fn output_add(hub: State<SharedHub>, name: Option<String>) -> u32 {
-    hub.lock().unwrap().output_add(name)
+    hub.lock().unwrap_or_else(|e| e.into_inner()).output_add(name)
 }
 
 #[tauri::command]
 fn output_update(hub: State<SharedHub>, id: u32, name: Option<String>, bg: Option<String>, lt: Option<bool>) -> Result<(), String> {
-    hub.lock().unwrap().output_update(id, name, bg, lt)
+    hub.lock().unwrap_or_else(|e| e.into_inner()).output_update(id, name, bg, lt)
 }
 
 #[tauri::command]
 fn output_stats(hub: State<SharedHub>, slot: u32) -> Value {
-    hub.lock().unwrap().output_stats(slot)
+    hub.lock().unwrap_or_else(|e| e.into_inner()).output_stats(slot)
 }
 
 #[tauri::command]
 fn swap_outputs(hub: State<SharedHub>, a: u32, b: u32) {
-    hub.lock().unwrap().swap_outputs(a, b);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).swap_outputs(a, b);
 }
 
 #[tauri::command]
 fn group_move(hub: State<SharedHub>, id: u32, track: String, delta: i32) {
-    hub.lock().unwrap().group_move(id, &track, delta);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).group_move(id, &track, delta);
 }
 
 #[tauri::command]
 fn apply_priority(hub: State<SharedHub>) {
-    hub.lock().unwrap().apply_priority();
+    hub.lock().unwrap_or_else(|e| e.into_inner()).apply_priority();
 }
 
 #[tauri::command]
 fn set_lower_third(hub: State<SharedHub>, label: String, name: Option<String>, title: String) {
-    hub.lock().unwrap().set_lower_third(&label, name, title);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_lower_third(&label, name, title);
 }
 
 #[tauri::command]
 fn output_move(hub: State<SharedHub>, id: u32, delta: i32) {
-    hub.lock().unwrap().output_move(id, delta);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).output_move(id, delta);
 }
 
 #[tauri::command]
 fn output_delete(hub: State<SharedHub>, id: u32) {
-    hub.lock().unwrap().output_delete(id);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).output_delete(id);
 }
 
 #[tauri::command]
 fn set_obs(hub: State<SharedHub>, obs: ObsConfig) {
-    hub.lock().unwrap().set_obs(obs);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_obs(obs);
 }
 
 #[tauri::command]
 fn set_thumbs(hub: State<SharedHub>, on: bool) {
-    hub.lock().unwrap().set_thumbs(on);
+    hub.lock().unwrap_or_else(|e| e.into_inner()).set_thumbs(on);
 }
 
 #[tauri::command]
@@ -231,7 +231,7 @@ pub fn run() {
         ])
         .setup(move |app| {
             {
-                let mut h = hub.lock().unwrap();
+                let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
                 h.app = Some(app.handle().clone());
                 // OBSYARD_CONFIG_DIR: cartella di configurazione separata (test e sviluppo),
                 // così non si tocca quella dell'app installata
@@ -241,7 +241,7 @@ pub fn run() {
                 };
                 h.load(dir.join("config.json"));
             }
-            let platform = hub.lock().unwrap().settings.platform.clone();
+            let platform = hub.lock().unwrap_or_else(|e| e.into_inner()).settings.platform.clone();
             native::start(app.handle().clone());
             let listener = server::bind(PORT)
                 .map_err(|e| format!("porta 127.0.0.1:{PORT} occupata ({e}): OBSYard è già aperto?"))?;

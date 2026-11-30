@@ -74,6 +74,13 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     return true;
   };
   const originLine = (sdp: string) => /^o=.*$/m.exec(sdp)?.[0] ?? "";
+  /** mappe che crescono a ogni ospite/offerta: oltre `max` voci si tolgono le più vecchie */
+  const capMap = <K, V>(m: Map<K, V>, max: number) => {
+    for (const k of m.keys()) {
+      if (m.size <= max) break;
+      m.delete(k);
+    }
+  };
 
   const syInfo = (e: Entry) => {
     const sid = e.syStream ?? localStream.get(e.track.id);
@@ -224,6 +231,7 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
       if (!e) return;
       tracks.delete(uid);
       ended.set(uid, { kind: track.kind, origin: e.origin, label: labelOf(e) });
+      capMap(ended, 500);
       refreshAll();
       publishTracks();
     };
@@ -364,11 +372,16 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
         if (dir === "out") changed = setName(ownClientId, b.displayName);
         break;
       case "offer":
-        if (dir === "in" && b.jsep?.sdp && b.streamId) offerStream.set(originLine(b.jsep.sdp), b.streamId);
+        if (dir === "in" && b.jsep?.sdp && b.streamId) {
+          offerStream.set(originLine(b.jsep.sdp), b.streamId);
+          capMap(offerStream, 500);
+        }
         // offerte che pubblichiamo noi: "a=msid:<stream> <idtraccia>"; lo streamId arriva a parte
         // (publishStream/configure con lo stesso connectionId)
-        if (dir === "out" && b.jsep?.sdp && b.connectionId)
+        if (dir === "out" && b.jsep?.sdp && b.connectionId) {
           connTracks.set(b.connectionId, [...b.jsep.sdp.matchAll(/^a=msid:\S+ (\S+)/gm)].map((x: RegExpMatchArray) => x[1]));
+          capMap(connTracks, 200);
+        }
         break;
     }
     if (dir === "out" && b.connectionId && b.streamId && connTracks.has(b.connectionId)) {
@@ -534,6 +547,7 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
           // Discord ha riusato la connessione per un altro utente: per noi è una sorgente nuova
           tracks.delete(uid);
           ended.set(uid, { kind: e.track.kind, origin: e.origin, label: labelOf(e) });
+          capMap(ended, 500);
           const fresh = `r${++seq}-${e.track.id}`;
           uids.set(e.track, fresh);
           tracks.set(fresh, e);
@@ -632,7 +646,10 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
         dcMessage(ws, e.data);
         record("in", ws, e.data);
       });
-      ws.addEventListener("close", () => sockets.splice(sockets.indexOf(ws), 1));
+      ws.addEventListener("close", () => {
+        const i = sockets.indexOf(ws);
+        if (i >= 0) sockets.splice(i, 1);
+      });
       return ws;
     },
   });
@@ -811,17 +828,22 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
   const thumbEvery = () => 1000 / Math.min(15, Math.max(0.2, Number(settings.thumbFps) || 0.5));
   const thumbLoop = async () => {
     const started = performance.now();
-    if (thumbsOn) {
-      const out: Record<string, string> = {};
-      for (const [id, e] of tracks) {
-        if (e.track.kind !== "video" || onAir(e) === false) continue;
-        const url = await grab(e);
-        if (url) out[id] = url;
+    try {
+      if (thumbsOn) {
+        const out: Record<string, string> = {};
+        for (const [id, e] of tracks) {
+          if (e.track.kind !== "video" || onAir(e) === false) continue;
+          // una traccia che dà errore (es. appena terminata) non ferma le altre
+          const url = await grab(e).catch((err) => (log("miniatura", err), null));
+          if (url) out[id] = url;
+        }
+        if (Object.keys(out).length) invoke("pub_thumbs", { thumbs: out }).catch(() => {});
       }
-      if (Object.keys(out).length) invoke("pub_thumbs", { thumbs: out }).catch(() => {});
+    } finally {
+      // sempre: un'eccezione non deve fermare le miniature per il resto della diretta.
+      // Il tempo speso a catturare conta: a fps alti si riparte subito, mai sotto 20 ms
+      setTimeout(thumbLoop, Math.max(20, thumbEvery() - (performance.now() - started)));
     }
-    // il tempo speso a catturare conta: a fps alti si riparte subito, mai sotto 20 ms
-    setTimeout(thumbLoop, Math.max(20, thumbEvery() - (performance.now() - started)));
   };
 
   // ------------------------------------------------- risoluzione degli slot
@@ -1018,6 +1040,8 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
     growing?: boolean;
     empty?: boolean;
     aTrack?: MediaStreamTrack;
+    /** cresce a ogni avvio/arresto dell'audio: scarta gli avvii superati */
+    aGen?: number;
     aNodes?: { src: AudioNode; proc: AudioWorkletNode | ScriptProcessorNode; mute: GainNode; el: HTMLAudioElement };
   }
   const natives = new Map<number, NativeOut>();
@@ -1196,14 +1220,24 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
       a.el.srcObject = null;
     }
     n.aNodes = n.aTrack = undefined;
+    n.aGen = (n.aGen ?? 0) + 1; // un avvio ancora in attesa del modulo non deve più completarsi
   };
   const nvStartAudio = async (n: NativeOut, track: MediaStreamTrack) => {
     n.aTrack = track; // subito: un secondo nativeRefresh non la riavvia mentre il modulo si carica
-    nvCtx ??= new AudioContext({ sampleRate: 48000 });
+    const gen = (n.aGen = (n.aGen ?? 0) + 1);
+    if (!nvCtx) {
+      const c = (nvCtx = new AudioContext({ sampleRate: 48000 }));
+      // Windows può sospenderlo (cambio di dispositivo audio, standby): senza ripresa l'audio
+      // verso il plugin OBS resterebbe muto per il resto della diretta
+      c.onstatechange = () => {
+        if (c.state === "suspended" || (c.state as string) === "interrupted") void c.resume().catch(() => {});
+      };
+    }
     const ctx = nvCtx;
     void ctx.resume().catch(() => {});
     const worklet = await nvTap(ctx);
-    if (n.aTrack !== track) return; // cambiata nel frattempo
+    // fermata o riavviata nel frattempo (anche sulla stessa traccia): questo avvio è superato
+    if (n.aGen !== gen || n.aTrack !== track) return;
     // Chromium: l'audio WebRTC remoto arriva a Web Audio solo se un elemento lo riproduce (muto)
     const el = new Audio();
     el.muted = true;
@@ -1514,7 +1548,18 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
   // Frame in arrivo, solo per le tracce remote attualmente su uno slot (costo: 1 getStats ogni 500 ms).
   // Chrome non segna subito "muted" una traccia remota che smette di ricevere frame.
   const STALL_MS = 1200;
+  /** controllo precedente ancora in corso: sotto carico getStats può durare più di 500 ms */
+  let stallBusy = false;
   setInterval(async () => {
+    if (stallBusy) return;
+    stallBusy = true;
+    try {
+      await checkStalls();
+    } finally {
+      stallBusy = false;
+    }
+  }, 500);
+  const checkStalls = async () => {
     const used = new Set<MediaStreamTrack>();
     subs.forEach((s) => s.v.sender.track && used.add(s.v.sender.track));
     // anche quelle assegnate ma nascoste perché ferme: devono poter tornare visibili
@@ -1546,7 +1591,7 @@ import type { Output, Settings, SlotAssign, TrackInfo, TrackOrigin } from "./typ
       }
     }
     if (changed) refreshAll();
-  }, 500);
+  };
   setTimeout(thumbLoop, 1500);
   // pulizia di sicurezza: tracce terminate senza evento "ended"
   setInterval(() => {
